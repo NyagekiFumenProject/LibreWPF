@@ -342,6 +342,7 @@ namespace System.Windows
         {
             InvalidateArrange();
             RenderingInvalidated = true;
+            BumpPortableVisualTreeVersion();
         }
 
 
@@ -942,6 +943,7 @@ namespace System.Windows
                         _finalRect = finalRect;
 
                         ArrangeDirty = false;
+                        BumpPortableVisualTreeVersion();
 
                         //reset request.
                         if (ArrangeRequest != null)
@@ -1176,6 +1178,7 @@ namespace System.Windows
                         {
                             DpiScaleXValues.Add(_dpiScaleX);
                             DpiScaleYValues.Add(_dpiScaleY);
+                            PublishDpiScaleSnapshotLocked();
                         }
                     }
 
@@ -1355,6 +1358,7 @@ namespace System.Windows
             {
                 _size = value;
                 InvalidateHitTestBounds();
+                BumpPortableVisualTreeVersion();
             }
         }
 
@@ -3024,6 +3028,7 @@ namespace System.Windows
 
             // The IsVisible property depends on this property.
             uie.UpdateIsVisibleCache();
+            BumpPortableVisualTreeVersion();
         }
 
         private static bool ValidateVisibility(object o)
@@ -3417,6 +3422,7 @@ namespace System.Windows
         {
             UIElement uie = (UIElement) d;
             uie.ClipToBoundsCache = (bool) e.NewValue;
+            BumpPortableVisualTreeVersion();
 
             //if never measured, then nothing to do, it should be measured at some point
             if(!uie.NeverMeasured || !uie.NeverArranged)
@@ -4715,7 +4721,27 @@ namespace System.Windows
 
         internal static List<double> DpiScaleXValues = new List<double>(3);
         internal static List<double> DpiScaleYValues = new List<double>(3);
+        internal static volatile DpiScale[] DpiScaleSnapshot = Array.Empty<DpiScale>();
         internal static object DpiLock = new object();
+
+        internal static void PublishDpiScaleSnapshotLocked()
+        {
+            int count = Math.Min(DpiScaleXValues.Count, DpiScaleYValues.Count);
+            if (count == 0)
+            {
+                DpiScaleSnapshot = Array.Empty<DpiScale>();
+                return;
+            }
+
+            var snapshot = new DpiScale[count];
+            for (int i = 0; i < count; i++)
+            {
+                snapshot[i] = new DpiScale(DpiScaleXValues[i], DpiScaleYValues[i]);
+            }
+
+            DpiScaleSnapshot = snapshot;
+            Visual.BumpPortableVisualTreeVersion();
+        }
         private static double _dpiScaleX = 1.0;
         private static double _dpiScaleY = 1.0;
         private static bool _setDpi = true;
@@ -4791,13 +4817,27 @@ namespace System.Windows
         internal bool MeasureDirty
         {
             get { return ReadFlag(CoreFlags.MeasureDirty); }
-            set { WriteFlag(CoreFlags.MeasureDirty, value); }
+            set
+            {
+                if (ReadFlag(CoreFlags.MeasureDirty) != value)
+                {
+                    WriteFlag(CoreFlags.MeasureDirty, value);
+                    BumpPortableVisualTreeVersion();
+                }
+            }
         }
 
         internal bool ArrangeDirty
         {
             get { return ReadFlag(CoreFlags.ArrangeDirty); }
-            set { WriteFlag(CoreFlags.ArrangeDirty, value); }
+            set
+            {
+                if (ReadFlag(CoreFlags.ArrangeDirty) != value)
+                {
+                    WriteFlag(CoreFlags.ArrangeDirty, value);
+                    BumpPortableVisualTreeVersion();
+                }
+            }
         }
 
         internal bool MeasureInProgress

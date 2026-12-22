@@ -561,6 +561,7 @@ namespace System.Windows.Media
         private void InvalidatePortableRenderDataSnapshot()
         {
             _portableRenderDataSnapshot = null;
+            Visual.BumpPortableVisualTreeVersion();
         }
 
         private static object ExportPortableDependentResource(object resource)

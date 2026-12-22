@@ -130,6 +130,7 @@ namespace MS.Internal
                 {
                     UIElement.DpiScaleXValues.Insert(0, systemDpiScale.DpiScaleX);
                     UIElement.DpiScaleYValues.Insert(0, systemDpiScale.DpiScaleY);
+                    UIElement.PublishDpiScaleSnapshotLocked();
                 }
             }
 

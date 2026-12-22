@@ -119,7 +119,11 @@ public sealed class ProGpuWpfDrawingFrame
         DpiScaleX = NormalizeDpiScale(dpiScaleX);
         DpiScaleY = NormalizeDpiScale(dpiScaleY);
 
-        _rootVisual.Context.Clear();
+        if (_rootVisual.Context.Commands.Count != 0)
+        {
+            _rootVisual.Context.Clear();
+            _rootVisual.Invalidate();
+        }
         _rootVisual.Size = new Vector2(LogicalWidth, LogicalHeight);
 
         if (_retainedWpfVisualRoot != null)
@@ -140,7 +144,10 @@ public sealed class ProGpuWpfDrawingFrame
 
         if (_popupRetainedWpfVisualRoot != null)
         {
-            _popupRetainedWpfVisualRoot.ClearChildren();
+            if (_popupRetainedWpfVisualRoot.Children.Count != 0)
+            {
+                _popupRetainedWpfVisualRoot.ClearChildren();
+            }
             _popupRetainedWpfVisualRoot.Size = new Vector2(LogicalWidth, LogicalHeight);
             _popupRetainedWpfVisualRoot.Offset = Vector2.Zero;
             _popupRetainedWpfVisualRoot.Transform = Matrix4x4.Identity;
@@ -150,19 +157,58 @@ public sealed class ProGpuWpfDrawingFrame
 
         if (_sceneRootVisual != null)
         {
-            _sceneRootVisual.ClearChildren();
             _sceneRootVisual.Size = new Vector2(LogicalWidth, LogicalHeight);
-            if (_retainedWpfVisualRoot != null)
-            {
-                _sceneRootVisual.AddChild(_retainedWpfVisualRoot);
-            }
+            EnsureSceneRootChildren(
+                _sceneRootVisual,
+                _retainedWpfVisualRoot,
+                _rootVisual,
+                _popupRetainedWpfVisualRoot);
+        }
+    }
 
-            _sceneRootVisual.AddChild(_rootVisual);
-
-            if (_popupRetainedWpfVisualRoot != null)
+    private static void EnsureSceneRootChildren(
+        ProGpuContainerVisual sceneRoot,
+        ProGpuContainerVisual? retainedWpfVisualRoot,
+        ProGpuDrawingVisual rootVisual,
+        ProGpuContainerVisual? popupRetainedWpfVisualRoot)
+    {
+        var expectedCount = 1 +
+            (retainedWpfVisualRoot != null ? 1 : 0) +
+            (popupRetainedWpfVisualRoot != null ? 1 : 0);
+        var children = sceneRoot.Children;
+        if (children.Count == expectedCount)
+        {
+            var index = 0;
+            var matches = true;
+            if (retainedWpfVisualRoot != null && !ReferenceEquals(children[index++], retainedWpfVisualRoot))
             {
-                _sceneRootVisual.AddChild(_popupRetainedWpfVisualRoot);
+                matches = false;
             }
+            if (matches && !ReferenceEquals(children[index++], rootVisual))
+            {
+                matches = false;
+            }
+            if (matches && popupRetainedWpfVisualRoot != null && !ReferenceEquals(children[index], popupRetainedWpfVisualRoot))
+            {
+                matches = false;
+            }
+            if (matches)
+            {
+                return;
+            }
+        }
+
+        sceneRoot.ClearChildren();
+        if (retainedWpfVisualRoot != null)
+        {
+            sceneRoot.AddChild(retainedWpfVisualRoot);
+        }
+
+        sceneRoot.AddChild(rootVisual);
+
+        if (popupRetainedWpfVisualRoot != null)
+        {
+            sceneRoot.AddChild(popupRetainedWpfVisualRoot);
         }
     }
 

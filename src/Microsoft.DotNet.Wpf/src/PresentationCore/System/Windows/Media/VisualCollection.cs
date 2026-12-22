@@ -581,6 +581,7 @@ namespace System.Windows.Media
             {
                 _data += 2;
             }
+            Visual.BumpPortableVisualTreeVersion();
         }
 
         private bool IsReadOnlyInternal

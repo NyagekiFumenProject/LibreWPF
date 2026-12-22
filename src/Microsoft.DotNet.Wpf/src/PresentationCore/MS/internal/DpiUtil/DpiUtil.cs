@@ -200,6 +200,7 @@ namespace MS.Internal
                 {
                     UIElement.DpiScaleXValues.Add(pixelsPerInchX / DpiUtil.DefaultPixelsPerInch);
                     UIElement.DpiScaleYValues.Add(pixelsPerInchY / DpiUtil.DefaultPixelsPerInch);
+                    UIElement.PublishDpiScaleSnapshotLocked();
                 }
 
                 // Since we only have 2 bits to spare in VisualFlags, we use the first 3 possible

@@ -75,8 +75,17 @@ namespace System.Windows.Media
     /// Derived Visuals render their content first and then render the children, or in other
     /// words, the content of a Visual is always behind the content of its children.
     /// </summary>
-    public abstract partial class Visual : DependencyObject, DUCE.IResource, IPortableVisualChildrenSource, IPortableVisualStateSource, IPortableVisualBoundsSource
+    public abstract partial class Visual : DependencyObject, DUCE.IResource, IPortableVisualChildrenSource, IPortableVisualStateSource, IPortableVisualBoundsSource, IPortableVisualTreeVersionSource
     {
+        private static long s_portableVisualTreeVersion;
+
+        internal static void BumpPortableVisualTreeVersion()
+        {
+            System.Threading.Interlocked.Increment(ref s_portableVisualTreeVersion);
+        }
+
+        ulong IPortableVisualTreeVersionSource.PortableVisualTreeVersion =>
+            (ulong)System.Threading.Volatile.Read(ref s_portableVisualTreeVersion);
         // --------------------------------------------------------------------
         //
         //   Constants
@@ -3503,6 +3512,8 @@ namespace System.Windows.Media
 
                     Debug.Assert(EffectField.GetValue(this) == null, "Not expecting both BitmapEffect and Effect to be set on the same node");
                 }
+
+                BumpPortableVisualTreeVersion();
             }
         }
 
@@ -3543,6 +3554,7 @@ namespace System.Windows.Media
                 }
 
                 bitmapEffectState.BitmapEffectInput = newBitmapEffectInput;
+                BumpPortableVisualTreeVersion();
             }
         }
 
@@ -4904,34 +4916,39 @@ namespace System.Windows.Media
         /// </summary>
         internal DpiScale GetDpi()
         {
-            DpiScale dpi;
-            lock (UIElement.DpiLock)
+            DpiScale[] snapshot = UIElement.DpiScaleSnapshot;
+            if (snapshot.Length == 0)
             {
-                if (UIElement.DpiScaleXValues.Count == 0)
+                // This is for scenarios where an HWND hasn't been created yet.
+                return UIElement.EnsureDpiScale();
+            }
+
+            int index = 0;
+            index = CheckFlagsAnd(VisualFlags.DpiScaleFlag1) ? index | 1 : index;
+            index = CheckFlagsAnd(VisualFlags.DpiScaleFlag2) ? index | 2 : index;
+
+            if (index < 3)
+            {
+                if (index < snapshot.Length)
                 {
-                    // This is for scenarios where an HWND hasn't been created yet.
-                    return UIElement.EnsureDpiScale();
-                }
-
-                // initialized to system DPI as a fallback value
-                dpi = new DpiScale(UIElement.DpiScaleXValues[0], UIElement.DpiScaleYValues[0]);
-
-                int index = 0;
-                index = CheckFlagsAnd(VisualFlags.DpiScaleFlag1) ? index | 1 : index;
-                index = CheckFlagsAnd(VisualFlags.DpiScaleFlag2) ? index | 2 : index;
-
-                if (index < 3 && UIElement.DpiScaleXValues[index] != 0 && UIElement.DpiScaleYValues[index] != 0)
-                {
-                    dpi = new DpiScale(UIElement.DpiScaleXValues[index], UIElement.DpiScaleYValues[index]);
-                }
-
-                else if (index >= 3)
-                {
-                    int actualIndex = DpiIndex.GetValue(this);
-                    dpi = new DpiScale(UIElement.DpiScaleXValues[actualIndex], UIElement.DpiScaleYValues[actualIndex]);
+                    DpiScale candidate = snapshot[index];
+                    if (candidate.DpiScaleX != 0 && candidate.DpiScaleY != 0)
+                    {
+                        return candidate;
+                    }
                 }
             }
-            return dpi;
+            else
+            {
+                int actualIndex = DpiIndex.GetValue(this);
+                if ((uint)actualIndex < (uint)snapshot.Length)
+                {
+                    return snapshot[actualIndex];
+                }
+            }
+
+            // initialized to system DPI as a fallback value
+            return snapshot[0];
         }
 
         /// <summary>
@@ -5136,6 +5153,11 @@ namespace System.Windows.Media
             bool value,
             VisualProxyFlags flagsToChange)
         {
+            if (value)
+            {
+                BumpPortableVisualTreeVersion();
+            }
+
             _proxy.SetFlagsOnAllChannels(
                 value,
                 flagsToChange);
@@ -5162,6 +5184,11 @@ namespace System.Windows.Media
         /// </summary>
         internal void SetFlags(bool value, VisualFlags flags)
         {
+            if ((flags & VisualFlags.UseLayoutRounding) != 0)
+            {
+                BumpPortableVisualTreeVersion();
+            }
+
             _flags = value ? (_flags | flags) : (_flags & (~flags));
         }
 
@@ -5170,6 +5197,7 @@ namespace System.Windows.Media
         /// </summary>
         internal void SetDpiScaleVisualFlags(DpiRecursiveChangeArgs args)
         {
+            BumpPortableVisualTreeVersion();
             _flags = args.DpiScaleFlag1 ? (_flags | VisualFlags.DpiScaleFlag1) : (_flags & ~VisualFlags.DpiScaleFlag1);
             _flags = args.DpiScaleFlag2 ? (_flags | VisualFlags.DpiScaleFlag2) : (_flags & ~VisualFlags.DpiScaleFlag2);
             if (args.DpiScaleFlag1 && args.DpiScaleFlag2)
@@ -5419,6 +5447,7 @@ namespace System.Windows.Media
             VisualFlags flags,
             VisualProxyFlags proxyFlags)
         {
+            BumpPortableVisualTreeVersion();
             while ((e != null) &&
                    (!e.CheckFlagsAnd(flags) || !e.CheckFlagsOnAllChannels(proxyFlags)))
             {

@@ -1146,6 +1146,7 @@ public unsafe sealed class ProGpuWpfCompositionTarget : IDisposable
         visual.ClipBounds = null;
         visual.OuterClipBounds = null;
         visual.Effect = null;
+        visual.Invalidate();
     }
 
     internal IWpfImageSourceAdapter? CreateFrameImageSourceAdapter(IWpfImageSourceAdapter? imageSourceAdapter, float dpiScale = 1f)

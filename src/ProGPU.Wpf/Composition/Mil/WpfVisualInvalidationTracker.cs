@@ -25,6 +25,7 @@ using PortableVisualLayoutState = ProGPU.Wpf.Interop.PortableVisualLayoutState;
 using PortableVisualLayoutStateSource = ProGPU.Wpf.Interop.IPortableVisualLayoutStateSource;
 using PortableVisualState = ProGPU.Wpf.Interop.PortableVisualState;
 using PortableVisualStateSource = ProGPU.Wpf.Interop.IPortableVisualStateSource;
+using PortableVisualTreeVersionSource = ProGPU.Wpf.Interop.IPortableVisualTreeVersionSource;
 
 namespace System.Windows.Media.ProGPU.Composition.Mil;
 
@@ -39,16 +40,24 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
     private readonly List<InvalidationSubscription> _subscriptions = new();
     private readonly Dictionary<object, VisualStateSnapshot> _visualStateSnapshots = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<object, object?[]> _visualChildrenSnapshots = new(ReferenceEqualityComparer.Instance);
+    private readonly List<(object Source, VisualStateSnapshot Snapshot)> _pendingVisualStateSnapshotUpdates = new();
     private readonly HashSet<object> _dirtySources = new(ReferenceEqualityComparer.Instance);
     private readonly List<object> _changedSources = new();
     private readonly HashSet<object> _visualStateTraversalVisited = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<object> _visualChildrenCurrentSources = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<object> _subscriptionTraversalVisited = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<object> _subscribedSources = new(ReferenceEqualityComparer.Instance);
     private object? _root;
     private object? _lastDirtySource;
     private bool _isDirty;
     private bool _isRefreshing;
     private bool _subscriptionsNeedRefresh;
+    private ulong _lastVisualTreeVersion;
+    private bool _hasVisualTreeVersion;
+    private ulong _pendingVisualTreeVersion;
+    private bool _hasPendingVisualTreeVersion;
+    private bool _allVisualSourcesAreTreeVersioned;
+    private long _subscriptionRefreshCount;
 
     public event EventHandler? Invalidated;
 
@@ -59,6 +68,8 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
     public int SubscriptionCount => _subscriptions.Count;
 
     public int VisualStateSnapshotCount => _visualStateSnapshots.Count;
+
+    public long SubscriptionRefreshCount => _subscriptionRefreshCount;
 
     public int DirtySourceCount => _dirtySources.Count;
 
@@ -173,7 +184,29 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         _isDirty = false;
         _dirtySources.Clear();
         _lastDirtySource = null;
-        RefreshSubscriptionsIfNeeded();
+        if (_subscriptionsNeedRefresh)
+        {
+            _pendingVisualStateSnapshotUpdates.Clear();
+            _hasPendingVisualTreeVersion = false;
+            RefreshSubscriptions();
+        }
+        else if (_pendingVisualStateSnapshotUpdates.Count > 0 || _hasPendingVisualTreeVersion)
+        {
+            for (var i = 0; i < _pendingVisualStateSnapshotUpdates.Count; i++)
+            {
+                var (source, snapshot) = _pendingVisualStateSnapshotUpdates[i];
+                _visualStateSnapshots[source] = snapshot;
+            }
+
+            _pendingVisualStateSnapshotUpdates.Clear();
+            if (_hasPendingVisualTreeVersion)
+            {
+                _lastVisualTreeVersion = _pendingVisualTreeVersion;
+                _hasVisualTreeVersion = true;
+                _hasPendingVisualTreeVersion = false;
+            }
+        }
+
         return wasDirty;
     }
 
@@ -184,12 +217,28 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
             return false;
         }
 
+        var versionSource = _allVisualSourcesAreTreeVersioned
+            ? _root as PortableVisualTreeVersionSource
+            : null;
+        ulong currentTreeVersion = 0;
+        if (versionSource != null)
+        {
+            currentTreeVersion = versionSource.PortableVisualTreeVersion;
+            if (_hasVisualTreeVersion && currentTreeVersion == _lastVisualTreeVersion)
+            {
+                return _isDirty;
+            }
+        }
+
         // A resource notification may precede visual state or child changes
         // that have no invalidation event. Collect those changes even while
         // dirty, before branch replay and ConsumeDirty refresh the snapshots.
         _changedSources.Clear();
+        _pendingVisualStateSnapshotUpdates.Clear();
+        _hasPendingVisualTreeVersion = false;
         _visualStateTraversalVisited.Clear();
         _visualChildrenCurrentSources.Clear();
+        var requiresSubscriptionRefresh = false;
         try
         {
             CollectVisualStateAndChildrenChanges(
@@ -197,8 +246,12 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
                 _visualStateSnapshots,
                 _visualChildrenSnapshots,
                 _visualChildrenCurrentSources,
+                _subscribedSources,
                 _changedSources,
-                _visualStateTraversalVisited);
+                _pendingVisualStateSnapshotUpdates,
+                _visualStateTraversalVisited,
+                ref requiresSubscriptionRefresh);
+            var changedCountBeforeRemoved = _changedSources.Count;
             CollectRemovedVisualStateSources(
                 _visualStateSnapshots,
                 _visualStateTraversalVisited,
@@ -207,13 +260,39 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
                 _visualChildrenSnapshots,
                 _visualChildrenCurrentSources,
                 _changedSources);
+            if (_changedSources.Count > changedCountBeforeRemoved)
+            {
+                requiresSubscriptionRefresh = true;
+            }
 
             if (_changedSources.Count == 0)
             {
+                _pendingVisualStateSnapshotUpdates.Clear();
+                if (versionSource != null)
+                {
+                    _lastVisualTreeVersion = currentTreeVersion;
+                    _hasVisualTreeVersion = true;
+                }
+
                 return _isDirty;
             }
 
-            MarkDirtyListAndRefresh(_changedSources);
+            if (requiresSubscriptionRefresh)
+            {
+                _pendingVisualStateSnapshotUpdates.Clear();
+                MarkDirtyListAndRefresh(_changedSources);
+            }
+            else
+            {
+                if (versionSource != null)
+                {
+                    _pendingVisualTreeVersion = currentTreeVersion;
+                    _hasPendingVisualTreeVersion = true;
+                }
+
+                MarkDirtyList(_changedSources);
+            }
+
             return true;
         }
         finally
@@ -265,15 +344,22 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         ClearSubscriptions();
         _visualStateSnapshots.Clear();
         _visualChildrenSnapshots.Clear();
+        _pendingVisualStateSnapshotUpdates.Clear();
         _dirtySources.Clear();
         _changedSources.Clear();
         _visualStateTraversalVisited.Clear();
         _visualChildrenCurrentSources.Clear();
         _subscriptionTraversalVisited.Clear();
+        _subscribedSources.Clear();
         _root = null;
         _lastDirtySource = null;
         _isDirty = false;
         _subscriptionsNeedRefresh = false;
+        _lastVisualTreeVersion = 0;
+        _hasVisualTreeVersion = false;
+        _pendingVisualTreeVersion = 0;
+        _hasPendingVisualTreeVersion = false;
+        _allVisualSourcesAreTreeVersioned = false;
     }
 
     public void Dispose()
@@ -287,7 +373,7 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         RequestSubscriptionRefresh();
     }
 
-    private void MarkDirtyListAndRefresh(IReadOnlyList<object> sources)
+    private void MarkDirtyList(IReadOnlyList<object> sources)
     {
         var shouldRaiseInvalidated = false;
         for (var i = 0; i < sources.Count; i++)
@@ -296,6 +382,11 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         }
 
         RaiseInvalidatedIfNeeded(shouldRaiseInvalidated);
+    }
+
+    private void MarkDirtyListAndRefresh(IReadOnlyList<object> sources)
+    {
+        MarkDirtyList(sources);
         RequestSubscriptionRefresh();
     }
 
@@ -304,14 +395,6 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         if (_root != null)
         {
             _subscriptionsNeedRefresh = true;
-        }
-    }
-
-    private void RefreshSubscriptionsIfNeeded()
-    {
-        if (_subscriptionsNeedRefresh)
-        {
-            RefreshSubscriptions();
         }
     }
 
@@ -331,7 +414,10 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         _isRefreshing = true;
         try
         {
+            _subscriptionRefreshCount++;
             _subscriptionsNeedRefresh = false;
+            _pendingVisualStateSnapshotUpdates.Clear();
+            _hasPendingVisualTreeVersion = false;
             ClearSubscriptions();
             _visualStateSnapshots.Clear();
             SubscribeGraph(_root);
@@ -344,12 +430,24 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
 
     private void SubscribeGraph(object root)
     {
+        var versionSource = root as PortableVisualTreeVersionSource;
+        var treeVersionBeforeSubscribe = versionSource != null
+            ? versionSource.PortableVisualTreeVersion
+            : 0UL;
+        _allVisualSourcesAreTreeVersioned = versionSource != null;
+        _hasVisualTreeVersion = false;
+
         _subscriptionTraversalVisited.Clear();
         _visualChildrenCurrentSources.Clear();
         try
         {
             SubscribeObject(root, _subscriptionTraversalVisited);
             RemoveStaleVisualChildrenSnapshots(_visualChildrenSnapshots, _visualChildrenCurrentSources);
+            if (_allVisualSourcesAreTreeVersioned)
+            {
+                _lastVisualTreeVersion = treeVersionBeforeSubscribe;
+                _hasVisualTreeVersion = true;
+            }
         }
         finally
         {
@@ -365,9 +463,56 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
             return;
         }
 
+        _subscribedSources.Add(source);
+
+        if (_allVisualSourcesAreTreeVersioned &&
+            source is not PortableVisualTreeVersionSource &&
+            (source is PortableVisualStateSource ||
+             source is PortableVisualLayoutStateSource ||
+             source is PortableVisualChildrenSource))
+        {
+            _allVisualSourcesAreTreeVersioned = false;
+        }
+
         SubscribeInvalidationEvents(source);
-        CaptureVisualStateSnapshot(source);
-        CaptureVisualChildrenSnapshot(source);
+        if (TryReadVisualStateSnapshot(
+                source,
+                out var snapshot,
+                default,
+                out var hasPortableVisualState,
+                out var visualState,
+                out var hasPortableLayoutState,
+                out var layoutState,
+                out var hasDrawingContent,
+                out var drawingContent))
+        {
+            _visualStateSnapshots[source] = snapshot;
+        }
+
+        var hasVisualChildren = TryGetPortableVisualChildrenSource(source, out var visualChildrenSource, out var childCount);
+        if (hasVisualChildren)
+        {
+            _visualChildrenCurrentSources.Add(source);
+            if (_visualChildrenSnapshots.TryGetValue(source, out var previousSnapshot) &&
+                VisualChildrenSnapshotEquals(visualChildrenSource, childCount, previousSnapshot))
+            {
+                _visualChildrenSnapshots[source] = previousSnapshot;
+            }
+            else if (childCount == 0)
+            {
+                _visualChildrenSnapshots[source] = Array.Empty<object?>();
+            }
+            else
+            {
+                var children = new object?[childCount];
+                for (var i = 0; i < childCount; i++)
+                {
+                    children[i] = TryGetPortableVisualChild(visualChildrenSource, i);
+                }
+
+                _visualChildrenSnapshots[source] = children;
+            }
+        }
 
         if (source is INotifyCollectionChanged collectionChanged)
         {
@@ -386,7 +531,20 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         }
 
         var dependencyState = new SubscribeDependencyState(this, visited);
-        VisitPortableDependencies(source, ref dependencyState, default(SubscribeDependencyVisitor));
+        VisitPortableDependenciesCore(
+            source,
+            ref dependencyState,
+            default(SubscribeDependencyVisitor),
+            hasPreCapturedState: true,
+            hasPortableVisualState,
+            visualState,
+            hasPortableLayoutState,
+            layoutState,
+            hasDrawingContent,
+            drawingContent,
+            hasVisualChildren,
+            visualChildrenSource,
+            childCount);
     }
 
     private void CaptureVisualStateSnapshot(object source)
@@ -414,8 +572,11 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         Dictionary<object, VisualStateSnapshot> previousStates,
         Dictionary<object, object?[]> previousChildren,
         HashSet<object> currentChildrenSources,
+        HashSet<object> subscribedSources,
         List<object> changedSources,
-        HashSet<object> visited)
+        List<(object Source, VisualStateSnapshot Snapshot)> pendingSnapshotUpdates,
+        HashSet<object> visited,
+        ref bool requiresSubscriptionRefresh)
     {
         currentChildrenSources.Clear();
         visited.Clear();
@@ -424,8 +585,11 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
             previousStates,
             previousChildren,
             currentChildrenSources,
+            subscribedSources,
             changedSources,
-            visited);
+            pendingSnapshotUpdates,
+            visited,
+            ref requiresSubscriptionRefresh);
     }
 
     private static void CaptureObjectVisualStateAndChildren(
@@ -433,8 +597,11 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         Dictionary<object, VisualStateSnapshot> previousStates,
         Dictionary<object, object?[]> previousChildren,
         HashSet<object> currentChildrenSources,
+        HashSet<object> subscribedSources,
         List<object> changedSources,
-        HashSet<object> visited)
+        List<(object Source, VisualStateSnapshot Snapshot)> pendingSnapshotUpdates,
+        HashSet<object> visited,
+        ref bool requiresSubscriptionRefresh)
     {
         if (source == null || IsTerminalValue(source) || !visited.Add(source))
         {
@@ -442,25 +609,55 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         }
 
         bool hasPreviousState = previousStates.TryGetValue(source, out var previousState);
-        if (TryReadVisualStateSnapshot(source, out var snapshot, previousState.LayoutClip))
+        if (TryReadVisualStateSnapshot(
+                source,
+                out var snapshot,
+                previousState.LayoutClip,
+                out var hasPortableVisualState,
+                out var visualState,
+                out var hasPortableLayoutState,
+                out var layoutState,
+                out var hasDrawingContent,
+                out var drawingContent))
         {
-            if (!hasPreviousState || !previousState.Equals(snapshot))
+            if (!hasPreviousState)
             {
                 changedSources.Add(source);
+                requiresSubscriptionRefresh = true;
+            }
+            else if (!previousState.Equals(snapshot))
+            {
+                changedSources.Add(source);
+                if (!previousState.HasSameDependencyReferences(snapshot) &&
+                    (!previousState.HasSameNonDrawingDependencyReferences(snapshot) ||
+                     !CanSkipRefreshForDrawingContentChange(
+                         previousState.DrawingContentReference,
+                         snapshot.DrawingContentReference,
+                         subscribedSources)))
+                {
+                    requiresSubscriptionRefresh = true;
+                }
+                else if (!requiresSubscriptionRefresh)
+                {
+                    pendingSnapshotUpdates.Add((source, snapshot));
+                }
             }
         }
-        else if (previousStates.ContainsKey(source))
+        else if (hasPreviousState)
         {
             changedSources.Add(source);
+            requiresSubscriptionRefresh = true;
         }
 
-        if (TryGetPortableVisualChildrenSource(source, out var visualChildrenSource, out var count))
+        var hasVisualChildren = TryGetPortableVisualChildrenSource(source, out var visualChildrenSource, out var count);
+        if (hasVisualChildren)
         {
             currentChildrenSources.Add(source);
             if (!previousChildren.TryGetValue(source, out var previousSnapshot) ||
-                !VisualChildrenSnapshotEquals(visualChildrenSource, count, previousSnapshot))
+                !VisualChildrenSnapshotEquals(visualChildrenSource!, count, previousSnapshot))
             {
                 changedSources.Add(source);
+                requiresSubscriptionRefresh = true;
             }
         }
 
@@ -470,18 +667,78 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
                 previousStates,
                 previousChildren,
                 currentChildrenSources,
+                subscribedSources,
                 changedSources,
-                visited);
+                pendingSnapshotUpdates,
+                visited,
+                requiresSubscriptionRefresh);
             VisitCollectionItems(collection, ref collectionState, default(CaptureVisualStateAndChildrenDependencyVisitor));
+            requiresSubscriptionRefresh = collectionState.RequiresSubscriptionRefresh;
         }
 
         var dependencyState = new CaptureVisualStateAndChildrenDependencyState(
             previousStates,
             previousChildren,
             currentChildrenSources,
+            subscribedSources,
             changedSources,
-            visited);
-        VisitPortableDependencies(source, ref dependencyState, default(CaptureVisualStateAndChildrenDependencyVisitor));
+            pendingSnapshotUpdates,
+            visited,
+            requiresSubscriptionRefresh);
+        VisitPortableDependenciesCore(
+            source,
+            ref dependencyState,
+            default(CaptureVisualStateAndChildrenDependencyVisitor),
+            hasPreCapturedState: true,
+            hasPortableVisualState,
+            visualState,
+            hasPortableLayoutState,
+            layoutState,
+            hasDrawingContent,
+            drawingContent,
+            hasVisualChildren,
+            visualChildrenSource,
+            count);
+        requiresSubscriptionRefresh = dependencyState.RequiresSubscriptionRefresh;
+    }
+
+    private static bool CanSkipRefreshForDrawingContentChange(
+        object? previousContent,
+        object? currentContent,
+        HashSet<object> subscribedSources)
+    {
+        if (ReferenceEquals(previousContent, currentContent))
+        {
+            return true;
+        }
+
+        if (currentContent == null)
+        {
+            return previousContent is PortableRenderDataSource;
+        }
+
+        if (currentContent is not PortableRenderDataSource renderDataSource ||
+            !renderDataSource.TryGetPortableRenderDataSnapshot(out var renderDataSnapshot))
+        {
+            return false;
+        }
+
+        var dependentResources = renderDataSnapshot.DependentResources;
+        for (var i = 0; i < dependentResources.Count; i++)
+        {
+            var dependency = dependentResources[i];
+            if (dependency == null || IsTerminalValue(dependency))
+            {
+                continue;
+            }
+
+            if (!subscribedSources.Contains(dependency))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static void CollectTrackedDependencies(
@@ -568,9 +825,39 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
     private static bool TryReadVisualStateSnapshot(
         object source, out VisualStateSnapshot snapshot, WpfLayoutClipKey previousLayoutClip = default)
     {
+        return TryReadVisualStateSnapshot(
+            source,
+            out snapshot,
+            previousLayoutClip,
+            out _,
+            out _,
+            out _,
+            out _,
+            out _,
+            out _);
+    }
+
+    private static bool TryReadVisualStateSnapshot(
+        object source,
+        out VisualStateSnapshot snapshot,
+        WpfLayoutClipKey previousLayoutClip,
+        out bool hasPortableVisualState,
+        out PortableVisualState visualState,
+        out bool hasPortableLayoutState,
+        out PortableVisualLayoutState layoutState,
+        out bool hasDrawingContent,
+        out object? drawingContent)
+    {
         var builder = new VisualStateSnapshotBuilder();
-        var hasPortableVisualState = TryGetPortableVisualState(source, out var visualState);
-        var hasPortableLayoutState = TryGetPortableVisualLayoutState(source, out var layoutState);
+        hasPortableVisualState = TryGetPortableVisualState(source, out visualState);
+        hasPortableLayoutState = TryGetPortableVisualLayoutState(source, out layoutState);
+        drawingContent = null;
+        hasDrawingContent = source is PortableDrawingContentSource drawingContentSource
+            && drawingContentSource.TryGetPortableDrawingContent(out drawingContent);
+        if (hasDrawingContent)
+        {
+            builder.SetDrawingContent(drawingContent);
+        }
 
         if (hasPortableVisualState && visualState.HasVisibility)
         {
@@ -984,17 +1271,51 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         TVisitor visitor)
         where TVisitor : struct, IPortableDependencyVisitor<TState>
     {
+        VisitPortableDependenciesCore(
+            source,
+            ref state,
+            visitor,
+            hasPreCapturedState: false,
+            hasPreCapturedVisualState: false,
+            preCapturedVisualState: null,
+            hasPreCapturedLayoutState: false,
+            preCapturedLayoutState: null,
+            hasPreCapturedDrawingContent: false,
+            preCapturedDrawingContent: null,
+            hasPreCapturedVisualChildren: false,
+            preCapturedVisualChildrenSource: null,
+            preCapturedVisualChildrenCount: 0);
+    }
+
+    private static void VisitPortableDependenciesCore<TState, TVisitor>(
+        object source,
+        ref TState state,
+        TVisitor visitor,
+        bool hasPreCapturedState,
+        bool hasPreCapturedVisualState,
+        PortableVisualState? preCapturedVisualState,
+        bool hasPreCapturedLayoutState,
+        PortableVisualLayoutState? preCapturedLayoutState,
+        bool hasPreCapturedDrawingContent,
+        object? preCapturedDrawingContent,
+        bool hasPreCapturedVisualChildren,
+        PortableVisualChildrenSource? preCapturedVisualChildrenSource,
+        int preCapturedVisualChildrenCount)
+        where TVisitor : struct, IPortableDependencyVisitor<TState>
+    {
         if (source is global::ProGPU.Wpf.Interop.IPortablePenStateSource penSource
             && penSource.TryGetPortablePenState(out var penState))
         {
             VisitPortableDependency(ref state, visitor, penState.Brush);
         }
 
-        if (source is PortableDrawingContentSource drawingContentSource
-            && drawingContentSource.TryGetPortableDrawingContent(out var drawingContent)
-            && drawingContent != null)
+        var hasDrawingContent = hasPreCapturedState
+            ? hasPreCapturedDrawingContent
+            : source is PortableDrawingContentSource drawingContentSource
+                && drawingContentSource.TryGetPortableDrawingContent(out preCapturedDrawingContent);
+        if (hasDrawingContent && preCapturedDrawingContent != null)
         {
-            VisitPortableDependency(ref state, visitor, drawingContent);
+            VisitPortableDependency(ref state, visitor, preCapturedDrawingContent);
         }
 
         if (source is PortableDrawingImageSource drawingImageSource
@@ -1020,58 +1341,64 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
             }
         }
 
-        if (TryGetPortableVisualChildrenSource(source, out var visualChildrenSource, out var visualChildrenCount))
+        var hasVisualChildren = hasPreCapturedState
+            ? hasPreCapturedVisualChildren
+            : TryGetPortableVisualChildrenSource(source, out preCapturedVisualChildrenSource, out preCapturedVisualChildrenCount);
+        if (hasVisualChildren)
         {
-            for (var i = 0; i < visualChildrenCount; i++)
+            for (var i = 0; i < preCapturedVisualChildrenCount; i++)
             {
-                VisitPortableDependency(ref state, visitor, TryGetPortableVisualChild(visualChildrenSource, i));
+                VisitPortableDependency(ref state, visitor, TryGetPortableVisualChild(preCapturedVisualChildrenSource!, i));
             }
         }
 
-        if (source is PortableVisualStateSource visualStateSource
-            && visualStateSource.TryGetPortableVisualState(out var visualState))
+        var hasVisualState = hasPreCapturedState
+            ? hasPreCapturedVisualState
+            : source is PortableVisualStateSource visualStateSource && visualStateSource.TryGetPortableVisualState(out preCapturedVisualState);
+        if (hasVisualState && preCapturedVisualState != null)
         {
-            if (visualState.HasTransform)
+            if (preCapturedVisualState.HasTransform)
             {
-                VisitPortableDependency(ref state, visitor, visualState.Transform);
+                VisitPortableDependency(ref state, visitor, preCapturedVisualState.Transform);
             }
 
-            if (visualState.HasClip)
+            if (preCapturedVisualState.HasClip)
             {
-                VisitPortableDependency(ref state, visitor, visualState.Clip);
+                VisitPortableDependency(ref state, visitor, preCapturedVisualState.Clip);
             }
 
-            if (visualState.HasOpacityMask)
+            if (preCapturedVisualState.HasOpacityMask)
             {
-                VisitPortableDependency(ref state, visitor, visualState.OpacityMask);
+                VisitPortableDependency(ref state, visitor, preCapturedVisualState.OpacityMask);
             }
 
-            if (visualState.HasEffect)
+            if (preCapturedVisualState.HasEffect)
             {
-                VisitPortableDependency(ref state, visitor, visualState.Effect);
+                VisitPortableDependency(ref state, visitor, preCapturedVisualState.Effect);
             }
 
-            if (visualState.HasBitmapEffect)
+            if (preCapturedVisualState.HasBitmapEffect)
             {
-                VisitPortableDependency(ref state, visitor, visualState.BitmapEffect);
+                VisitPortableDependency(ref state, visitor, preCapturedVisualState.BitmapEffect);
             }
 
-            if (visualState.HasBitmapEffectInput)
+            if (preCapturedVisualState.HasBitmapEffectInput)
             {
-                VisitPortableDependency(ref state, visitor, visualState.BitmapEffectInput);
+                VisitPortableDependency(ref state, visitor, preCapturedVisualState.BitmapEffectInput);
             }
 
-            if (visualState.HasCacheMode)
+            if (preCapturedVisualState.HasCacheMode)
             {
-                VisitPortableDependency(ref state, visitor, visualState.CacheMode);
+                VisitPortableDependency(ref state, visitor, preCapturedVisualState.CacheMode);
             }
         }
 
-        if (source is PortableVisualLayoutStateSource visualLayoutSource
-            && visualLayoutSource.TryGetPortableVisualLayoutState(out var layoutState)
-            && layoutState.HasLayoutClip)
+        var hasLayoutState = hasPreCapturedState
+            ? hasPreCapturedLayoutState
+            : source is PortableVisualLayoutStateSource visualLayoutSource && visualLayoutSource.TryGetPortableVisualLayoutState(out preCapturedLayoutState);
+        if (hasLayoutState && preCapturedLayoutState != null && preCapturedLayoutState.HasLayoutClip)
         {
-            VisitPortableDependency(ref state, visitor, layoutState.LayoutClip);
+            VisitPortableDependency(ref state, visitor, preCapturedLayoutState.LayoutClip);
         }
 
         if (source is PortableGeometryDrawingStateSource geometryDrawingSource
@@ -1311,20 +1638,26 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         }
     }
 
-    private readonly struct CaptureVisualStateAndChildrenDependencyState
+    private struct CaptureVisualStateAndChildrenDependencyState
     {
         public CaptureVisualStateAndChildrenDependencyState(
             Dictionary<object, VisualStateSnapshot> snapshots,
             Dictionary<object, object?[]> previousChildren,
             HashSet<object> currentChildrenSources,
+            HashSet<object> subscribedSources,
             List<object> changedSources,
-            HashSet<object> visited)
+            List<(object Source, VisualStateSnapshot Snapshot)> pendingSnapshotUpdates,
+            HashSet<object> visited,
+            bool requiresSubscriptionRefresh)
         {
             Snapshots = snapshots;
             PreviousChildren = previousChildren;
             CurrentChildrenSources = currentChildrenSources;
+            SubscribedSources = subscribedSources;
             ChangedSources = changedSources;
+            PendingSnapshotUpdates = pendingSnapshotUpdates;
             Visited = visited;
+            RequiresSubscriptionRefresh = requiresSubscriptionRefresh;
         }
 
         public Dictionary<object, VisualStateSnapshot> Snapshots { get; }
@@ -1333,9 +1666,15 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
 
         public HashSet<object> CurrentChildrenSources { get; }
 
+        public HashSet<object> SubscribedSources { get; }
+
         public List<object> ChangedSources { get; }
 
+        public List<(object Source, VisualStateSnapshot Snapshot)> PendingSnapshotUpdates { get; }
+
         public HashSet<object> Visited { get; }
+
+        public bool RequiresSubscriptionRefresh { get; set; }
     }
 
     private readonly struct CaptureVisualStateAndChildrenDependencyVisitor :
@@ -1344,13 +1683,18 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
     {
         public void Visit(ref CaptureVisualStateAndChildrenDependencyState state, object? dependency)
         {
+            var requiresRefresh = state.RequiresSubscriptionRefresh;
             CaptureObjectVisualStateAndChildren(
                 dependency,
                 state.Snapshots,
                 state.PreviousChildren,
                 state.CurrentChildrenSources,
+                state.SubscribedSources,
                 state.ChangedSources,
-                state.Visited);
+                state.PendingSnapshotUpdates,
+                state.Visited,
+                ref requiresRefresh);
+            state.RequiresSubscriptionRefresh = requiresRefresh;
         }
     }
 
@@ -1476,10 +1820,14 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
             bool hasRenderSize,
             double renderWidth,
             double renderHeight,
-            global::ProGPU.Wpf.Interop.PortableVisualVisibility? visibility)
+            global::ProGPU.Wpf.Interop.PortableVisualVisibility? visibility,
+            bool hasDrawingContentProperty,
+            object? drawingContentReference)
         {
             HasOffset = hasOffset;
             Visibility = visibility;
+            HasDrawingContentProperty = hasDrawingContentProperty;
+            DrawingContentReference = drawingContentReference;
             OffsetX = offsetX;
             OffsetY = offsetY;
             HasClipProperty = hasClipProperty;
@@ -1621,6 +1969,37 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
 
         private double RenderHeight { get; }
 
+        private bool HasDrawingContentProperty { get; }
+
+        public object? DrawingContentReference { get; }
+
+        public bool HasSameNonDrawingDependencyReferences(VisualStateSnapshot other)
+        {
+            return HasClipProperty == other.HasClipProperty &&
+                ReferenceEquals(ClipReference, other.ClipReference) &&
+                HasLayoutClipProperty == other.HasLayoutClipProperty &&
+                LayoutClip.Equals(other.LayoutClip) &&
+                HasTransformProperty == other.HasTransformProperty &&
+                ReferenceEquals(TransformReference, other.TransformReference) &&
+                HasOpacityMaskProperty == other.HasOpacityMaskProperty &&
+                ReferenceEquals(OpacityMaskReference, other.OpacityMaskReference) &&
+                HasEffectProperty == other.HasEffectProperty &&
+                ReferenceEquals(EffectReference, other.EffectReference) &&
+                HasBitmapEffectProperty == other.HasBitmapEffectProperty &&
+                ReferenceEquals(BitmapEffectReference, other.BitmapEffectReference) &&
+                HasBitmapEffectInputProperty == other.HasBitmapEffectInputProperty &&
+                ReferenceEquals(BitmapEffectInputReference, other.BitmapEffectInputReference) &&
+                HasCacheModeProperty == other.HasCacheModeProperty &&
+                ReferenceEquals(CacheModeReference, other.CacheModeReference);
+        }
+
+        public bool HasSameDependencyReferences(VisualStateSnapshot other)
+        {
+            return HasSameNonDrawingDependencyReferences(other) &&
+                HasDrawingContentProperty == other.HasDrawingContentProperty &&
+                ReferenceEquals(DrawingContentReference, other.DrawingContentReference);
+        }
+
         public bool Equals(VisualStateSnapshot other)
         {
             return HasOffset == other.HasOffset &&
@@ -1669,7 +2048,9 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
                 DoubleArraysEqual(SnappingGuidelinesY, other.SnappingGuidelinesY) &&
                 HasRenderSize == other.HasRenderSize &&
                 RenderWidth.Equals(other.RenderWidth) &&
-                RenderHeight.Equals(other.RenderHeight);
+                RenderHeight.Equals(other.RenderHeight) &&
+                HasDrawingContentProperty == other.HasDrawingContentProperty &&
+                ReferenceEquals(DrawingContentReference, other.DrawingContentReference);
         }
 
         public override bool Equals(object? obj)
@@ -1727,6 +2108,8 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
             hash.Add(HasRenderSize);
             hash.Add(RenderWidth);
             hash.Add(RenderHeight);
+            hash.Add(HasDrawingContentProperty);
+            hash.Add(GetReferenceHashCode(DrawingContentReference));
             return hash.ToHashCode();
         }
 
@@ -1817,8 +2200,17 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         private bool _hasRenderSize;
         private double _renderWidth;
         private double _renderHeight;
+        private bool _hasDrawingContentProperty;
+        private object? _drawingContentReference;
 
         public bool HasState { get; private set; }
+
+        public void SetDrawingContent(object? drawingContent)
+        {
+            HasState = true;
+            _hasDrawingContentProperty = true;
+            _drawingContentReference = drawingContent;
+        }
 
         public void SetVisibility(global::ProGPU.Wpf.Interop.PortableVisualVisibility visibility)
         {
@@ -2021,7 +2413,9 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
                 _hasRenderSize,
                 _renderWidth,
                 _renderHeight,
-                _visibility);
+                _visibility,
+                _hasDrawingContentProperty,
+                _drawingContentReference);
         }
     }
 
@@ -2033,6 +2427,7 @@ public sealed class WpfVisualInvalidationTracker : IDisposable
         }
 
         _subscriptions.Clear();
+        _subscribedSources.Clear();
     }
 
     private readonly struct InvalidationSubscription

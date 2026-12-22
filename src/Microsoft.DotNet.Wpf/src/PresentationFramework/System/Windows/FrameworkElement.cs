@@ -4863,7 +4863,6 @@ namespace System.Windows
         protected override Geometry GetLayoutClip(Size layoutSlotSize)
         {
             bool useLayoutRounding = this.UseLayoutRounding;
-            DpiScale dpi = GetDpi();
             if (useLayoutRounding)
             {
                 if (!CheckFlagsAnd(VisualFlags.UseLayoutRounding))
@@ -4874,6 +4873,7 @@ namespace System.Windows
 
             if (NeedsClipBounds || ClipToBounds)
             {
+                DpiScale dpi = useLayoutRounding ? GetDpi() : default;
                 // see if  MaxWidth/MaxHeight limit the element
                 MinMax mm = new MinMax(this);
                 if(useLayoutRounding && !FrameworkAppContextSwitches.DoNotApplyLayoutRoundingToMarginsAndBorderThickness)
