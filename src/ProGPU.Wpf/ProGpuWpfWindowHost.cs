@@ -53,6 +53,8 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
 
     private readonly ProGpuWpfWindowOptions _options;
     private readonly ProGpuWpfNativeHitTesting _nativeMilHitTests = new();
+    private readonly object _nativeLoopWakeupGate = new();
+    private AutoResetEvent? _nativeLoopWakeupEvent = new(false);
     private IWindow? _window;
     private ProGpuWpfResizeDiagnosticScope? _resizeDiagnostics;
     private int _nativeSizeAssignmentDepth;
@@ -976,20 +978,90 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
             {
                 // When a frame was actively presented, GPU/VSync pacing already regulates the loop;
                 // sleeping 1ms on Windows rounds up to the 15.6ms system timer tick and causes severe
-                // frame-pacing jitter (~40 FPS on 60Hz displays). Only sleep if no frame was presented
+                // frame-pacing jitter (~40 FPS on 60Hz displays). Only wait if no frame was presented
                 // (e.g. minimized or deferred) to avoid busy-spinning.
                 if (PresentedFrameCount == presentedBefore)
                 {
-                    Thread.Sleep(PortableNativeLoopActiveDelay);
+                    WaitForPortableNativeLoopTurn(PortableNativeLoopActiveDelay);
                 }
             }
             else
             {
-                Thread.Sleep(PortableNativeLoopIdleDelay);
+                WaitForPortableNativeLoopTurn(PortableNativeLoopIdleDelay);
             }
         }
 
         TraceNativeLoop("owner loop leaving: " + CreateNativeLoopTraceState());
+    }
+
+    private void SignalNativeLoopWakeup()
+    {
+        lock (_nativeLoopWakeupGate)
+        {
+            _nativeLoopWakeupEvent?.Set();
+        }
+    }
+
+    private void WaitForPortableNativeLoopTurn(TimeSpan delay)
+    {
+        int timeoutMs = (int)Math.Ceiling(delay.TotalMilliseconds);
+        if (timeoutMs <= 0)
+        {
+            return;
+        }
+
+        AutoResetEvent? wakeupEvent = _nativeLoopWakeupEvent;
+        if (OperatingSystem.IsWindows() && wakeupEvent != null)
+        {
+            bool addedRef = false;
+            var safeHandle = wakeupEvent.SafeWaitHandle;
+            try
+            {
+                safeHandle.DangerousAddRef(ref addedRef);
+                IntPtr handle = safeHandle.DangerousGetHandle();
+                // Wake immediately on cross-thread WPF Dispatcher posts (QS_POSTMESSAGE ->
+                // _msgProcessQueue), native input (QS_INPUT), or explicit host wakeups,
+                // without sleeping away an entire 16 ms idle turn. Deliberately exclude
+                // QS_PAINT/QS_TIMER so unvalidated HWNDs or recurring timers cannot busy-spin.
+                uint waitResult = NativeLoopWin32.MsgWaitForMultipleObjectsEx(
+                    1,
+                    ref handle,
+                    (uint)timeoutMs,
+                    NativeLoopWin32.QS_POSTMESSAGE | NativeLoopWin32.QS_INPUT,
+                    NativeLoopWin32.MWMO_INPUTAVAILABLE);
+                if (waitResult == NativeLoopWin32.WAIT_FAILED)
+                {
+                    wakeupEvent.WaitOne(timeoutMs);
+                }
+                return;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            finally
+            {
+                if (addedRef)
+                {
+                    safeHandle.DangerousRelease();
+                }
+            }
+        }
+
+        if (wakeupEvent != null)
+        {
+            try
+            {
+                wakeupEvent.WaitOne(timeoutMs);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+        else
+        {
+            Thread.Sleep(delay);
+        }
     }
 
     private bool ShouldKeepPortableNativeRunLoopAlive()
@@ -2282,6 +2354,17 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
             _nativeSourceOwner = null;
             DetachRenderScheduler(_wpfRenderScheduler);
             DisposeOwnedRenderScheduler();
+            AutoResetEvent? wakeupEvent;
+            lock (_nativeLoopWakeupGate)
+            {
+                wakeupEvent = _nativeLoopWakeupEvent;
+                _nativeLoopWakeupEvent = null;
+            }
+            if (wakeupEvent != null)
+            {
+                wakeupEvent.Set();
+                wakeupEvent.Dispose();
+            }
             _hostDisposalResourcesReleased = true;
         }
         finally { _isDisposingHostResources = false; }
@@ -5601,6 +5684,7 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
         DispatcherWakeupCount++;
         if (!TryProcessDispatcherWorkWakeup())
         {
+            SignalNativeLoopWakeup();
             TryRequestNativeLoopWakeup();
         }
     }
@@ -5734,6 +5818,11 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
 
     internal bool TryRequestNativeLoopWakeup()
     {
+        if (_nativeWindowThreadId != 0 && Environment.CurrentManagedThreadId != _nativeWindowThreadId)
+        {
+            SignalNativeLoopWakeup();
+        }
+
         var window = _window;
         return window != null && TryRequestNativeLoopWakeup(window.ContinueEvents);
     }
@@ -6565,5 +6654,21 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
         _windowController.SetCanResize(resizable);
         _windowController.SetCanMinimize(_canMinimize);
         _windowController.SetCanMaximize(_canMaximize);
+    }
+
+    private static class NativeLoopWin32
+    {
+        internal const uint QS_INPUT = 0x0407;
+        internal const uint QS_POSTMESSAGE = 0x0008;
+        internal const uint MWMO_INPUTAVAILABLE = 0x0004;
+        internal const uint WAIT_FAILED = 0xFFFFFFFF;
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        internal static extern uint MsgWaitForMultipleObjectsEx(
+            uint nCount,
+            ref IntPtr pHandles,
+            uint dwMilliseconds,
+            uint dwWakeMask,
+            uint dwFlags);
     }
 }
