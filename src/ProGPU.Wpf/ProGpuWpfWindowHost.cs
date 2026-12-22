@@ -130,6 +130,8 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
     private static bool s_isDrainingNativeWindowDisposals;
     private bool _hasPresentedFrame;
     private long _presentedFrameCount;
+    private int _offscreenEffectWarmupStarted;
+    private bool _offscreenEffectWarmupCompleted;
     private int _pendingRenderRequestIsWakeOnly;
     private bool _ownsRenderScheduler;
     private bool _isRendering;
@@ -562,6 +564,8 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
 
     public bool HasPresentedFrame => Volatile.Read(ref _hasPresentedFrame);
 
+    public bool IsOffscreenEffectPipelineWarmupCompleted => Volatile.Read(ref _offscreenEffectWarmupCompleted);
+
     public long PresentedFrameCount => Interlocked.Read(ref _presentedFrameCount);
 
     public ProGpuWpfFrameState LastPresentedFrameState { get; private set; }
@@ -926,6 +930,7 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
                 break;
             }
             var hadPendingRender = WpfRenderScheduler.HasPendingRenderRequest;
+            var presentedBefore = PresentedFrameCount;
             NativeLoopOwnerDoEventsCallCount++;
             try
             {
@@ -966,9 +971,22 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
                 break;
             }
 
-            Thread.Sleep(hadPendingRender || WpfRenderScheduler.HasPendingRenderRequest
-                ? PortableNativeLoopActiveDelay
-                : PortableNativeLoopIdleDelay);
+            var hasPendingRender = hadPendingRender || WpfRenderScheduler.HasPendingRenderRequest;
+            if (hasPendingRender)
+            {
+                // When a frame was actively presented, GPU/VSync pacing already regulates the loop;
+                // sleeping 1ms on Windows rounds up to the 15.6ms system timer tick and causes severe
+                // frame-pacing jitter (~40 FPS on 60Hz displays). Only sleep if no frame was presented
+                // (e.g. minimized or deferred) to avoid busy-spinning.
+                if (PresentedFrameCount == presentedBefore)
+                {
+                    Thread.Sleep(PortableNativeLoopActiveDelay);
+                }
+            }
+            else
+            {
+                Thread.Sleep(PortableNativeLoopIdleDelay);
+            }
         }
 
         TraceNativeLoop("owner loop leaving: " + CreateNativeLoopTraceState());
@@ -4567,6 +4585,67 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
         LastPresentedFrameState = frameState;
         Interlocked.Increment(ref _presentedFrameCount);
         Volatile.Write(ref _hasPresentedFrame, true);
+        ScheduleOffscreenEffectPipelineWarmupIfNeeded();
+    }
+
+    private void ScheduleOffscreenEffectPipelineWarmupIfNeeded()
+    {
+        if (_options.IsPopupSurface || _isDisposed)
+        {
+            return;
+        }
+
+        var target = _target;
+        if (target == null || target.Context.IsDisposed)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _offscreenEffectWarmupStarted, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                // Yield briefly after Frame 1 so immediate post-load layout/frames present unobstructed.
+                Thread.Sleep(50);
+                const int stepCount = global::ProGPU.Scene.Compositor.OffscreenEffectWarmupStepCount;
+                for (int step = 0; step < stepCount; step++)
+                {
+                    if (_isDisposed || target.Context.IsDisposed || !ReferenceEquals(_target, target))
+                    {
+                        return;
+                    }
+
+                    if (!target.Compositor.TryPrewarmOffscreenEffectPipelineStep(step))
+                    {
+                        return;
+                    }
+
+                    if (step + 1 < stepCount)
+                    {
+                        Thread.Sleep(5);
+                    }
+                }
+
+                if (!_isDisposed && !target.Context.IsDisposed && ReferenceEquals(_target, target))
+                {
+                    Volatile.Write(ref _offscreenEffectWarmupCompleted, true);
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (WgpuDeviceLostException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        });
     }
 
     private bool HasExplicitFrameCallbacks => Draw != null || WpfDraw != null || Render != null;
@@ -5603,6 +5682,8 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
         LastPresentedFrameState = default;
         Interlocked.Exchange(ref _presentedFrameCount, 0);
         Volatile.Write(ref _hasPresentedFrame, false);
+        Interlocked.Exchange(ref _offscreenEffectWarmupStarted, 0);
+        Volatile.Write(ref _offscreenEffectWarmupCompleted, false);
         SkippedFrameCount = 0;
         RetainedWpfReplaySkipCount = 0;
         RetainedWpfBranchReplayCount = 0;
