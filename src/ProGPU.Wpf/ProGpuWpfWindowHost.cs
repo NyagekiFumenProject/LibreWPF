@@ -2718,6 +2718,7 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
                     popupOwner?._window ?? throw new InvalidOperationException("The popup owner has no native window."),
                     windowOptions);
             });
+        GlfwWpfClipboard.RegisterWindowThread();
         _dpiWindowHintsConfigured = !createdOwnedCocoa && SilkNetGlfwDpiService.TryConfigureDpiWindowHints();
         _windowController = new SilkWindowController(_window);
         _windowController.SetIsPopup(_options.IsPopupSurface);

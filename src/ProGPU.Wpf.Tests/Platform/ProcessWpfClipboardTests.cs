@@ -43,6 +43,7 @@ public sealed class ProcessWpfClipboardTests
         Assert.Equal(new[] { "wl-copy", "xclip", "xsel" }, setCommands.Select(command => command.FileName).ToArray());
         Assert.Equal(new[] { "wl-paste", "xclip", "xsel" }, getCommands.Select(command => command.FileName).ToArray());
         Assert.All(setCommands, command => Assert.True(command.RedirectStandardInput));
+        Assert.All(setCommands, command => Assert.False(command.RedirectStandardError));
         Assert.All(getCommands, command => Assert.True(command.RedirectStandardOutput));
     }
 

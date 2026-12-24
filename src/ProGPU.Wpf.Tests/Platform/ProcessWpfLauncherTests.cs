@@ -31,7 +31,10 @@ public sealed class ProcessWpfLauncherTests
     {
         var services = new CrossPlatformWpfPlatformServices();
 
-        Assert.IsType<ProcessWpfClipboard>(services.Clipboard);
+        if (OperatingSystem.IsWindows())
+            Assert.IsType<ProcessWpfClipboard>(services.Clipboard);
+        else
+            Assert.IsType<GlfwWpfClipboard>(services.Clipboard);
         Assert.IsType<SilkNetWpfCursorService>(services.Cursors);
         Assert.IsType<QueuedWpfDispatcherService>(services.Dispatcher);
         Assert.IsType<SilkNetWpfDragDropService>(services.DragDrop);

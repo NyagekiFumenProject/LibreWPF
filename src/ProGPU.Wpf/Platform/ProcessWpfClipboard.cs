@@ -133,7 +133,10 @@ public sealed class ProcessWpfClipboard : IWpfClipboard
             UseShellExecute = false,
             RedirectStandardInput = redirectInput,
             RedirectStandardOutput = redirectOutput,
-            RedirectStandardError = true,
+            // Commands that set the clipboard (xclip, xsel, wl-copy) leave a background process
+            // serving the selection. It inherits stderr, so reading a redirected stderr to its end
+            // would block until another application takes the clipboard over.
+            RedirectStandardError = !redirectInput,
             CreateNoWindow = true
         };
     }

@@ -19,7 +19,11 @@ internal static class PortableClipboardService
     private static readonly ClipboardServiceRegistrar s_registrar = new ClipboardServiceRegistrar();
     private static IDisposable? s_registrarRegistration;
     private static IDataObject? s_dataObject;
-    private static bool s_hasManagedClipboardState;
+
+    // Native text observed right after the last managed write or the last external change.
+    // While the native clipboard still reports this text, s_dataObject is the clipboard content;
+    // any other value means another application has replaced the clipboard since then.
+    private static string? s_nativeTextBaseline;
     private static Func<string?>? s_getText;
     private static Action<string?>? s_setText;
 
@@ -53,13 +57,8 @@ internal static class PortableClipboardService
 
     internal static void Clear()
     {
-        lock (s_sync)
-        {
-            s_dataObject = null;
-            s_hasManagedClipboardState = true;
-        }
-
         Volatile.Read(ref s_setText)?.Invoke(null);
+        SetManagedState(null);
     }
 
     internal static bool TryClear()
@@ -86,44 +85,7 @@ internal static class PortableClipboardService
             return false;
         }
 
-        lock (s_sync)
-        {
-            if (s_dataObject != null)
-            {
-                dataObject = s_dataObject;
-                return true;
-            }
-
-            if (s_hasManagedClipboardState)
-            {
-                return true;
-            }
-        }
-
-        Func<string?>? getText = Volatile.Read(ref s_getText);
-        if (getText == null)
-        {
-            return true;
-        }
-
-        string? text = getText();
-        if (text == null)
-        {
-            return true;
-        }
-
-        var textDataObject = new PortableManagedDataObject();
-        textDataObject.SetData(DataFormats.UnicodeText, text, autoConvert: false);
-        lock (s_sync)
-        {
-            if (!s_hasManagedClipboardState && s_dataObject == null)
-            {
-                s_dataObject = textDataObject;
-            }
-
-            dataObject = s_dataObject;
-        }
-
+        dataObject = GetCurrentDataObject();
         return true;
     }
 
@@ -135,11 +97,7 @@ internal static class PortableClipboardService
             return false;
         }
 
-        lock (s_sync)
-        {
-            isCurrent = ReferenceEquals(s_dataObject, data);
-        }
-
+        isCurrent = ReferenceEquals(GetCurrentDataObject(), data);
         return true;
     }
 
@@ -197,15 +155,44 @@ internal static class PortableClipboardService
         }
 
         bool hasUnicodeText = TryGetUnicodeText(dataObject, out string? text);
+        Volatile.Read(ref s_setText)?.Invoke(hasUnicodeText ? text : null);
+        SetManagedState(dataObject);
+
+        return true;
+    }
+
+    private static void SetManagedState(IDataObject? dataObject)
+    {
+        // Read the text back instead of assuming the write succeeded: the native clipboard may be
+        // unavailable, refuse to clear, or normalize the text it was given.
+        string? nativeText = Volatile.Read(ref s_getText)?.Invoke();
         lock (s_sync)
         {
             s_dataObject = dataObject;
-            s_hasManagedClipboardState = true;
+            s_nativeTextBaseline = nativeText;
         }
+    }
 
-        Volatile.Read(ref s_setText)?.Invoke(hasUnicodeText ? text : null);
+    private static IDataObject? GetCurrentDataObject()
+    {
+        string? nativeText = Volatile.Read(ref s_getText)?.Invoke();
+        lock (s_sync)
+        {
+            if (!string.Equals(nativeText, s_nativeTextBaseline, StringComparison.Ordinal))
+            {
+                PortableManagedDataObject? externalDataObject = null;
+                if (nativeText != null)
+                {
+                    externalDataObject = new PortableManagedDataObject();
+                    externalDataObject.SetData(DataFormats.UnicodeText, nativeText, autoConvert: false);
+                }
 
-        return true;
+                s_dataObject = externalDataObject;
+                s_nativeTextBaseline = nativeText;
+            }
+
+            return s_dataObject;
+        }
     }
 
     private static bool TryGetUnicodeText(IDataObject dataObject, out string? text)
@@ -261,7 +248,7 @@ internal static class PortableClipboardService
                 lock (s_sync)
                 {
                     s_dataObject = null;
-                    s_hasManagedClipboardState = false;
+                    s_nativeTextBaseline = null;
                 }
             }
         }

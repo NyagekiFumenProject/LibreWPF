@@ -3880,11 +3880,12 @@ public sealed class WpfManagedProjectGraphTests
         Assert.Contains("portableManagedData.SetDataAsJson(format, data);", dataObject, StringComparison.Ordinal);
         Assert.Contains("return !s_isWindows;", clipboardService, StringComparison.Ordinal);
         Assert.Contains("s_dataObject = dataObject;", clipboardService, StringComparison.Ordinal);
-        Assert.Contains("private static bool s_hasManagedClipboardState;", clipboardService, StringComparison.Ordinal);
-        Assert.Contains("s_hasManagedClipboardState = true;", clipboardService, StringComparison.Ordinal);
+        Assert.Contains("private static string? s_nativeTextBaseline;", clipboardService, StringComparison.Ordinal);
+        Assert.Contains("string.Equals(nativeText, s_nativeTextBaseline, StringComparison.Ordinal)", clipboardService, StringComparison.Ordinal);
         Assert.Contains("Volatile.Read(ref s_setText)?.Invoke(hasUnicodeText ? text : null);", clipboardService, StringComparison.Ordinal);
         Assert.Contains("ClearKeepsManagedStateAuthoritativeOverStaleNativeText", portableClipboardServiceTests, StringComparison.Ordinal);
         Assert.Contains("SetFileDropListClearsNativeTextMirror", portableClipboardServiceTests, StringComparison.Ordinal);
+        Assert.Contains("ExternalNativeTextReplacesManagedState", portableClipboardServiceTests, StringComparison.Ordinal);
 
         Assert.Contains("if (PortableClipboardService.TryClear())", clipboard, StringComparison.Ordinal);
         Assert.Contains("if (PortableClipboardService.TryFlush())", clipboard, StringComparison.Ordinal);
