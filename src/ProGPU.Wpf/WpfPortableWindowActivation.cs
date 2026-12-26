@@ -61,6 +61,9 @@ public sealed partial class WpfPortableWindowActivation : IDisposable, INativeWi
     private IDisposable? _nativeWindowOwnerRegistration;
     private IWpfTimer? _dispatcherTimerPump;
     private bool _showActivated = true;
+    // ShowActivated only governs how a window is shown. Once the application
+    // explicitly activates it, it behaves like any other top-level window.
+    private bool _explicitActivationRequested;
     private bool _attachRootOnShow;
     private bool _isRegisteredNonActivatingOwnedWindow;
     private object? _ownerWindow;
@@ -509,14 +512,22 @@ public sealed partial class WpfPortableWindowActivation : IDisposable, INativeWi
     {
         ThrowIfDisposed();
         if (!PortableModalInputScope.AllowsInput(Window)) return false;
-        return Host.TryActivate();
+        bool previous = _explicitActivationRequested;
+        // Published first: the provider may raise Activated synchronously.
+        _explicitActivationRequested = true;
+        bool activated = Host.TryActivate();
+        if (!activated) _explicitActivationRequested = previous;
+        UpdateNonActivatingOwnedWindowRegistration();
+        return activated;
     }
 
     public void Hide()
     {
         ThrowIfDisposed();
         _showDeferredUntilRun = false;
+        _explicitActivationRequested = false;
         Host.Hide();
+        UpdateNonActivatingOwnedWindowRegistration();
         DispatchPortableShowWindowHook(isShown: false);
     }
 
@@ -783,9 +794,11 @@ public sealed partial class WpfPortableWindowActivation : IDisposable, INativeWi
         }
     }
 
+    private bool IsNonActivating => !_showActivated && !_explicitActivationRequested;
+
     private void UpdateNonActivatingOwnedWindowRegistration()
     {
-        if (!_showActivated && _ownerWindow != null)
+        if (IsNonActivating && _ownerWindow != null)
         {
             RegisterNonActivatingOwnedWindow();
             return;
@@ -845,7 +858,7 @@ public sealed partial class WpfPortableWindowActivation : IDisposable, INativeWi
                     continue;
                 }
 
-                if (!activation._showActivated &&
+                if (activation.IsNonActivating &&
                     ReferenceEquals(activation._ownerWindow, ownerWindow) &&
                     activation.Host.IsVisible)
                 {
@@ -1578,7 +1591,7 @@ public sealed partial class WpfPortableWindowActivation : IDisposable, INativeWi
 
     private bool ShouldSuppressHostActivationEvent(bool isActive)
     {
-        if (!_showActivated)
+        if (IsNonActivating)
         {
             return true;
         }
@@ -1811,7 +1824,7 @@ public sealed partial class WpfPortableWindowActivation : IDisposable, INativeWi
 
         bool suppressActivation = TryDispatchPortableMouseActivateHook(e, out bool eatInput);
         bool isActivationInput = e.Kind == WpfInputEventKind.MouseDown;
-        if (isActivationInput && !suppressActivation && _showActivated)
+        if (isActivationInput && !suppressActivation && !IsNonActivating)
         {
             TrySetWindowActivationState(Window, isActive: true);
         }

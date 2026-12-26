@@ -6,6 +6,7 @@ using System.Collections.Specialized;
 using System.Threading;
 using System.Windows.Input;
 using System.Windows.Controls.Primitives;
+using System.Windows.Media;
 using System.Windows.Threading;
 using MS.Internal;
 using ProGPU.Wpf.Interop;
@@ -56,6 +57,79 @@ namespace System.Windows
         {
             s_registrarRegistration ??= PortableWpfServiceRegistry.RegisterWindowActivationService(s_registrar);
             EnsureNativeInputPumpBridged();
+            PortableDragDropOperation.SourceFromScreenPoint = FindDragTargetSource;
+        }
+
+        private static long s_activationOrder;
+
+        // Hosts expose no native stacking query, so keep the order their windows came to front.
+        // Raising an owned window raises its whole ownership group.
+        private static void RecordBroughtToFront(Window window)
+        {
+            window.PortableActivationOrder = ++s_activationOrder;
+            GetRootOwner(window).PortableGroupActivationOrder = s_activationOrder;
+        }
+
+        private static Window GetRootOwner(Window window)
+        {
+            while (window.Owner is Window owner)
+                window = owner;
+            return window;
+        }
+
+        private static bool IsOwnedBy(Window window, Window candidate)
+        {
+            for (Window owner = window.Owner; owner != null; owner = owner.Owner)
+            {
+                if (ReferenceEquals(owner, candidate))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsInFrontOf(Window window, Window other)
+        {
+            if (IsOwnedBy(window, other)) return true;
+            if (IsOwnedBy(other, window)) return false;
+            if (window.Topmost != other.Topmost) return window.Topmost;
+            Window root = GetRootOwner(window), otherRoot = GetRootOwner(other);
+            return ReferenceEquals(root, otherRoot)
+                ? window.PortableActivationOrder > other.PortableActivationOrder
+                : root.PortableGroupActivationOrder > otherRoot.PortableGroupActivationOrder;
+        }
+
+        private static PortablePresentationSource FindDragTargetSource(PortablePresentationSource dragSource, Point screenPoint)
+        {
+            // A popup is always in front of the windows below it, but is not a Window itself.
+            if (dragSource.RootVisual is not Window && Contains(dragSource.RootVisual, screenPoint))
+                return dragSource;
+
+            PortablePresentationSource front = null;
+            Window frontWindow = null;
+            foreach (PresentationSource candidate in PresentationSource.CriticalCurrentSources)
+            {
+                if (candidate is not PortablePresentationSource source || !source.CheckAccess() || source.IsDisposed ||
+                    source.RootVisual is not Window window || window.IsDisposed || !window.IsVisible ||
+                    !window.IsHitTestVisible || window.WindowState == WindowState.Minimized ||
+                    !Contains(window, screenPoint))
+                {
+                    continue;
+                }
+
+                if (frontWindow == null || IsInFrontOf(window, frontWindow))
+                {
+                    front = source;
+                    frontWindow = window;
+                }
+            }
+
+            // A window blocked by a modal dialog still covers what is behind it.
+            return frontWindow != null && PortableModalInputScope.AllowsInput(frontWindow) ? front : null;
+        }
+
+        private static bool Contains(Visual root, Point screenPoint)
+        {
+            return root is UIElement element && new Rect(element.RenderSize).Contains(element.PointFromScreen(screenPoint));
         }
 
         /// <summary>
@@ -188,6 +262,8 @@ namespace System.Windows
 
             activation = activate(window) ?? throw new InvalidOperationException(
                 "The registered portable window host could not activate this Window. Falling back to Windows MIL is not permitted.");
+            // A window shown without activation still opens in front.
+            RecordBroughtToFront(window);
             return true;
         }
 
@@ -322,7 +398,11 @@ namespace System.Windows
             if (isActive && !PortableModalInputScope.AllowsInput(window))
                 return;
 
-            if (!isActive)
+            if (isActive)
+            {
+                RecordBroughtToFront(window);
+            }
+            else
             {
                 NotifyPortableInputProvidersDeactivated(window);
             }

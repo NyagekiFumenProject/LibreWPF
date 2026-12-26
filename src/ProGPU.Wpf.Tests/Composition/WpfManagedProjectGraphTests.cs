@@ -20645,7 +20645,7 @@ public sealed class WpfManagedProjectGraphTests
         // already-root point, which resolved the window's own chrome Border instead of the
         // element actually under the cursor, so ResolveDropTarget never found an AllowDrop target
         // and every portable drag completed silently with no DragOver/Drop at all.
-        Assert.Contains("var hit = (_source.RootVisual as UIElement)?.InputHitTest(rootPoint) as DependencyObject;", dragDropOperation, StringComparison.Ordinal);
+        Assert.Contains("var hit = (targetSource?.RootVisual as UIElement)?.InputHitTest(targetRootPoint) as DependencyObject;", dragDropOperation, StringComparison.Ordinal);
         Assert.DoesNotContain("MouseDevice.LocalHitTest(rootPoint, _source)", dragDropOperation, StringComparison.Ordinal);
     }
 

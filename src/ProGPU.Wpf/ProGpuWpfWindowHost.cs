@@ -1697,9 +1697,13 @@ public unsafe sealed class ProGpuWpfWindowHost : IDisposable
         ThrowIfDisposed();
 
         _windowState = windowState;
-        if (_window != null)
+        SilkWindowState nativeState = ToSilkWindowState(windowState);
+        // Silk maps every Normal assignment to glfwRestoreWindow, which on Win32 is
+        // ShowWindow(SW_RESTORE): re-asserting an unchanged state on a window that is still
+        // hidden would show and activate it before Show() attaches the WPF root visual.
+        if (_window != null && _window.WindowState != nativeState)
         {
-            _window.WindowState = ToSilkWindowState(windowState);
+            _window.WindowState = nativeState;
         }
 
         RequestRenderAndWakeNativeLoop();

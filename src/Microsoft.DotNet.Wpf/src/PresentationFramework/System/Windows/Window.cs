@@ -7722,6 +7722,12 @@ namespace System.Windows
             }
         }
 
+        // Maintained by PortableWindowActivationService; zero means never brought to front.
+        internal long PortableActivationOrder { get; set; }
+
+        // On a root owner: when any window of its ownership group last came to front.
+        internal long PortableGroupActivationOrder { get; set; }
+
         internal object PortableWindowActivation
         {
             get

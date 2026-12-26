@@ -21,9 +21,9 @@ namespace System.Windows
     ///
     /// This reimplements the same source-side protocol without OLE: capture the mouse on the drag
     /// source, push a nested <see cref="DispatcherFrame"/> so the call stays synchronous exactly
-    /// like the OLE path while still processing input, and on every mouse move hit-test the
-    /// portable source's visual tree (UIElement.InputHitTest on the root visual, which is already
-    /// source-agnostic) to find the current drop target - then drive the SAME
+    /// like the OLE path while still processing input, and on every mouse move find the window
+    /// under the pointer and hit-test its visual tree (UIElement.InputHitTest on the root visual,
+    /// which is already source-agnostic) to find the current drop target - then drive the SAME
     /// DragEnter/DragOver/DragLeave/Drop routed events real portable drop targets already handle
     /// via <see cref="DragDrop.ProcessPortableDragDrop"/> (that half of the pipeline was already
     /// built; only this source-side driver was missing). QueryContinueDrag/GiveFeedback are raised
@@ -64,6 +64,13 @@ namespace System.Windows
         /// </summary>
         [ThreadStatic]
         private static bool s_isRunning;
+
+        /// <summary>
+        /// Finds the frontmost window source of this process at a screen point, given the drag's
+        /// own source. Window ownership, activation order and modality live in
+        /// PresentationFramework, which installs this. Null means no window is there.
+        /// </summary>
+        internal static Func<PortablePresentationSource, Point, PortablePresentationSource> SourceFromScreenPoint { get; set; }
 
         internal static DragDropEffects Run(DependencyObject dragSource, DataObject dataObject, DragDropEffects allowedEffects)
         {
@@ -186,15 +193,18 @@ namespace System.Windows
                 return;
             }
 
-            // rootPoint is already in RootVisual space (both handlers in RunCore compute it with
-            // GetPosition(_source.RootVisual)), so hit-test it directly. MouseDevice.LocalHitTest's
+            // The pointer is captured by the drag source, so rootPoint keeps being reported relative
+            // to it even over another window (a floating tool window dragged onto the main window).
+            // Both rootPoint and targetRootPoint are already in their RootVisual's space (the
+            // handlers in RunCore use GetPosition(_source.RootVisual)), so hit-test directly. MouseDevice.LocalHitTest's
             // (point, source) overload treats its point as CLIENT units and runs PointUtil.ClientToRoot
             // over it first - double-transforming an already-root point, which then resolved the
             // window's chrome Border instead of the element actually under the cursor. Measured at the
             // same point mid-drag: InputHitTest said Canvas (the real AllowDrop target),
             // LocalHitTest said Border, so ResolveDropTarget walked Border -> Window, found nothing
             // AllowDrop, and every portable drag silently completed with no DragOver/Drop at all.
-            var hit = (_source.RootVisual as UIElement)?.InputHitTest(rootPoint) as DependencyObject;
+            PortablePresentationSource targetSource = ResolveTargetSource(rootPoint, out Point targetRootPoint);
+            var hit = (targetSource?.RootVisual as UIElement)?.InputHitTest(targetRootPoint) as DependencyObject;
             var target = ResolveDropTarget(hit);
 
             if (!ReferenceEquals(target, _currentTarget))
@@ -210,7 +220,7 @@ namespace System.Windows
 
                 if (target != null)
                 {
-                    var targetPoint = InputElement.TranslatePoint(rootPoint, _source.RootVisual, target);
+                    var targetPoint = InputElement.TranslatePoint(targetRootPoint, targetSource.RootVisual, target);
                     _lastEffects = DragDrop.ProcessPortableDragDrop(
                         target, DragDrop.DragEnterEvent, _dataObject,
                         keyStates, _allowedEffects, DragDropEffects.None, targetPoint);
@@ -222,7 +232,7 @@ namespace System.Windows
             }
             else if (target != null)
             {
-                var targetPoint = InputElement.TranslatePoint(rootPoint, _source.RootVisual, target);
+                var targetPoint = InputElement.TranslatePoint(targetRootPoint, targetSource.RootVisual, target);
                 _lastEffects = DragDrop.ProcessPortableDragDrop(
                     target, DragDrop.DragOverEvent, _dataObject,
                     keyStates, _allowedEffects, DragDropEffects.None, targetPoint);
@@ -235,7 +245,7 @@ namespace System.Windows
             {
                 if (_currentTarget != null)
                 {
-                    var targetPoint = InputElement.TranslatePoint(rootPoint, _source.RootVisual, _currentTarget);
+                    var targetPoint = InputElement.TranslatePoint(targetRootPoint, targetSource.RootVisual, _currentTarget);
                     _lastEffects = DragDrop.ProcessPortableDragDrop(
                         _currentTarget, DragDrop.DropEvent, _dataObject,
                         keyStates, _allowedEffects, DragDropEffects.None, targetPoint);
@@ -248,6 +258,20 @@ namespace System.Windows
                 _dropped = true;
                 frame.Continue = false;
             }
+        }
+
+        private PortablePresentationSource ResolveTargetSource(Point rootPoint, out Point targetRootPoint)
+        {
+            targetRootPoint = rootPoint;
+            Func<PortablePresentationSource, Point, PortablePresentationSource> resolve = SourceFromScreenPoint;
+            if (resolve == null || _source.IsDisposed || _source.RootVisual == null)
+                return _source;
+
+            Point screenPoint = _source.RootVisual.PointToScreen(rootPoint);
+            PortablePresentationSource target = resolve(_source, screenPoint);
+            if (target != null && !ReferenceEquals(target, _source))
+                targetRootPoint = target.RootVisual.PointFromScreen(screenPoint);
+            return target;
         }
 
         // Mirrors DragDrop.GetCurrentTarget's single-hit check (no ancestor walk) so a portable
